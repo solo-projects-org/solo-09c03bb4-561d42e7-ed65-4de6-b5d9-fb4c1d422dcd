@@ -15,15 +15,31 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 from datetime import datetime, timezone
+from fractions import Fraction
 from typing import Any
 
 from .db import Database
-from .schemas import CropVersionCreate, ImageCreate, OcrResultIn, SeamChangeIn
+from .schemas import (
+    CropVersionCreate,
+    ImageCreate,
+    OcrResultIn,
+    PublishIn,
+    RegionAcceptanceIn,
+    SeamChangeIn,
+)
 
 LEFT, RIGHT = "left", "right"
 SIDE_CN = {LEFT: "左页", RIGHT: "右页"}
+
+VERDICT_CN = {
+    "pass": "通过",
+    "pending_rescan": "待复扫",
+    "missing_scan": "漏扫",
+}
 
 
 class ApiError(Exception):
@@ -772,4 +788,407 @@ def get_pending_reocr(db: Database, image_id: str) -> dict[str, Any]:
         "pending_reocr": view["pending_reocr"],
         "cross_seam_boxes_all": view["cross_seam_boxes_all"],
         "message": view["message"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 按图验收：原图印刷区覆盖下界/上界与判定
+# ---------------------------------------------------------------------------
+
+def _has_text(box: dict[str, Any]) -> bool:
+    """“有字框”：框内识别出非空文字。"""
+    return bool((box.get("text") or "").strip())
+
+
+def _clip_rect(
+    rect: dict[str, int], region: dict[str, int]
+) -> tuple[int, int, int, int] | None:
+    """把矩形裁剪到验收区内；无交集返回 None。"""
+    x1 = max(int(rect["x1"]), int(region["x1"]))
+    y1 = max(int(rect["y1"]), int(region["y1"]))
+    x2 = min(int(rect["x2"]), int(region["x2"]))
+    y2 = min(int(rect["y2"]), int(region["y2"]))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
+def _union_area(rects: list[dict[str, int]], region: dict[str, int]) -> int:
+    """矩形落在验收区内的**并集**面积（原图坐标；重叠只计一次）。"""
+    clipped = [c for c in (_clip_rect(r, region) for r in rects) if c is not None]
+    if not clipped:
+        return 0
+    xs = sorted({r[0] for r in clipped} | {r[2] for r in clipped})
+    area = 0
+    prev = xs[0]
+    active: list[tuple[int, int]] = []
+    for x in xs:
+        if active:
+            # 求当前活动区间在 y 方向的并集长度。
+            ys = sorted((r[1], r[3]) for r in active)
+            total_y = 0
+            cur_lo, cur_hi = ys[0]
+            for lo, hi in ys[1:]:
+                if lo > cur_hi:
+                    total_y += cur_hi - cur_lo
+                    cur_lo, cur_hi = lo, hi
+                else:
+                    cur_hi = max(cur_hi, lo, hi)
+            total_y += cur_hi - cur_lo
+            area += total_y * (x - prev)
+        # [prev, x) 段结束后，先移除在 x 处结束的矩形，再加入从 x 开始的矩形。
+        active = [r for r in active if r[2] != x]
+        active.extend(r for r in clipped if r[0] == x)
+        prev = x
+    return area
+
+
+def _collect_lower_boxes(view: dict[str, Any]) -> list[dict[str, int]]:
+    """现行两页的有字框（已还原到原图坐标）。"""
+    out: list[dict[str, int]] = []
+    for side in (LEFT, RIGHT):
+        page = view["pages"][side]
+        for box in page["boxes"]:
+            if _has_text(box):
+                out.append(box["restored_original_box"])
+    return out
+
+
+def _collect_pending_boxes(view: dict[str, Any]) -> list[dict[str, int]]:
+    """待重识别的有字框（活动队列；已 resolved 时为空）。"""
+    return [
+        item["restored_original_box"]
+        for item in view["pending_reocr"]
+        if _has_text(item)
+    ]
+
+
+def _validate_regions(image: dict[str, Any], regions: list[Any]) -> list[dict[str, Any]]:
+    """校验验收区：编号唯一、矩形落在原图内。"""
+    width, height = int(image["width"]), int(image["height"])
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for r in regions:
+        if r.region_id in seen:
+            raise ApiError(
+                422,
+                "REGION_DUPLICATE_ID",
+                f"验收区编号 {r.region_id} 在同一请求中重复",
+            )
+        seen.add(r.region_id)
+        if r.x2 > width or r.y2 > height:
+            raise ApiError(
+                422,
+                "REGION_OUT_OF_IMAGE",
+                f"验收区 {r.region_id} 超出原图范围（{width}×{height}）："
+                f"({r.x1},{r.y1})-({r.x2},{r.y2})",
+                details={"width": width, "height": height},
+            )
+        out.append(
+            {
+                "region_id": r.region_id,
+                "x1": r.x1,
+                "y1": r.y1,
+                "x2": r.x2,
+                "y2": r.y2,
+                "min_coverage": float(r.min_coverage),
+            }
+        )
+    return out
+
+
+def _region_acceptance(view: dict[str, Any], regions: list[dict[str, Any]]) -> dict[str, Any]:
+    """纯函数：由现行两页视图 + 验收区计算上下界与判定。"""
+    lower_boxes = _collect_lower_boxes(view)
+    pending_boxes = _collect_pending_boxes(view)
+    results: list[dict[str, Any]] = []
+    for region in regions:
+        area = (region["x2"] - region["x1"]) * (region["y2"] - region["y1"])
+        lower_area = _union_area(lower_boxes, region)
+        # 上界 = 现行两页有字框 ∪ 待重识别有字框（重叠仍只计一次）。
+        upper_area = _union_area(lower_boxes + pending_boxes, region)
+        lower_cov = lower_area / area
+        upper_cov = upper_area / area
+        # 用有理数比较，避免浮点边界误判（如 0.7×100）。
+        required = Fraction(str(region["min_coverage"])) * area
+        if lower_area >= required:
+            verdict = "pass"
+        elif upper_area < required:
+            verdict = "missing_scan"
+        else:
+            verdict = "pending_rescan"
+        results.append(
+            {
+                **region,
+                "region_area": area,
+                "lower_area": lower_area,
+                "upper_area": upper_area,
+                "lower_coverage": round(lower_cov, 6),
+                "upper_coverage": round(upper_cov, 6),
+                "verdict": verdict,
+                "verdict_cn": VERDICT_CN[verdict],
+            }
+        )
+
+    if all(r["verdict"] == "pass" for r in results):
+        overall = "pass"
+    elif any(r["verdict"] == "missing_scan" for r in results):
+        overall = "missing_scan"
+    else:
+        overall = "pending_rescan"
+
+    return {
+        "regions": results,
+        "overall_verdict": overall,
+        "overall_verdict_cn": VERDICT_CN[overall],
+        "all_passed": overall == "pass",
+        "counts": {
+            "pass": sum(1 for r in results if r["verdict"] == "pass"),
+            "pending_rescan": sum(1 for r in results if r["verdict"] == "pending_rescan"),
+            "missing_scan": sum(1 for r in results if r["verdict"] == "missing_scan"),
+        },
+    }
+
+
+def _acceptance_fingerprint(
+    view: dict[str, Any], regions: list[dict[str, Any]], acceptance: dict[str, Any]
+) -> str:
+    """验收数据指纹：只看本图现行 OCR 内容、验收区与逐区结果，不看时间戳。
+
+    发布时在写事务内重算并比对；内容一变（复扫替换、旧结果重传等）指纹即变，
+    从而保证“验收所用的 OCR 数据仍是现行结果”。
+    """
+    img = view["image"]
+    pages = {}
+    for side in (LEFT, RIGHT):
+        page = view["pages"][side]
+        pages[side] = {
+            "status": page["status"],
+            "crop_version": page.get("crop_version"),
+            "text": page["text"],
+            "boxes": [
+                {
+                    "text": b["text"],
+                    "x1": b["x1"], "y1": b["y1"], "x2": b["x2"], "y2": b["y2"],
+                    "restored_original_box": b["restored_original_box"],
+                    "origin": b["provenance"]["origin"],
+                    "source_crop_version": b["provenance"]["crop_version"],
+                    "source_side": b["provenance"]["source_side"],
+                    "crop_seam_x": b["provenance"]["crop_seam_x"],
+                }
+                for b in page["boxes"]
+            ],
+        }
+    payload = {
+        "image": {
+            "image_id": img["image_id"],
+            "width": img["width"],
+            "height": img["height"],
+            "initial_seam_x": img["initial_seam_x"],
+            "seam_x": img["seam_x"],
+        },
+        "pages": pages,
+        "pending_reocr": [
+            {
+                "text": item["text"],
+                "restored_original_box": item["restored_original_box"],
+                "source": item["source"],
+            }
+            for item in view["pending_reocr"]
+        ],
+        "regions": regions,
+        "acceptance": {
+            "regions": [
+                {
+                    "region_id": r["region_id"],
+                    "region_area": r["region_area"],
+                    "lower_area": r["lower_area"],
+                    "upper_area": r["upper_area"],
+                    "verdict": r["verdict"],
+                }
+                for r in acceptance["regions"]
+            ],
+            "overall_verdict": acceptance["overall_verdict"],
+        },
+    }
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def get_region_acceptance(
+    db: Database, image_id: str, payload: RegionAcceptanceIn
+) -> dict[str, Any]:
+    """按图验收（只读）：现行两页有字框算下界，计入待重识别有字框算上界。"""
+    with db.read_tx() as conn:
+        snap = _load_snapshot(conn, image_id)
+        view = build_current_view(snap)
+        regions = _validate_regions(view["image"], payload.regions)
+        acceptance = _region_acceptance(view, regions)
+        fingerprint = _acceptance_fingerprint(view, regions, acceptance)
+    return {
+        "image_id": image_id,
+        "state_version": view["state_version"],
+        "image": view["image"],
+        "rescan_coverage": view["rescan_coverage"],
+        "reocr_status": view["reocr_status"],
+        "regions": acceptance["regions"],
+        "overall_verdict": acceptance["overall_verdict"],
+        "overall_verdict_cn": acceptance["overall_verdict_cn"],
+        "all_passed": acceptance["all_passed"],
+        "counts": acceptance["counts"],
+        "acceptance_fingerprint": fingerprint,
+        "message": (
+            "全部验收区下界达标，可发布。"
+            if acceptance["all_passed"]
+            else "存在未达标验收区，暂不可发布；已发布结果不受影响。"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 发布：全部区通过 + 验收数据仍为现行结果
+# ---------------------------------------------------------------------------
+
+def publish(
+    db: Database, image_id: str, payload: PublishIn
+) -> dict[str, Any]:
+    """发布现行两页与验收结果。
+
+    在**同一个写事务**内重算验收并核对指纹：
+    * 指纹缺失 / 与重算不一致 → 409，说明验收后 OCR 数据已变，需重新验收；
+    * 任一验收区未通过 → 409，不写入任何内容；
+    * 只有全部通过且数据仍是现行结果，才把两页快照 + 验收结果一并落库。
+    写入失败整体回滚，``GET published-pages`` 继续返回上一次成功发布的结果。
+    """
+    ts = now_iso()
+    with db.write_tx() as conn:
+        snap = _load_snapshot(conn, image_id)
+        view = build_current_view(snap)
+        regions = _validate_regions(view["image"], payload.regions)
+        acceptance = _region_acceptance(view, regions)
+        fingerprint = _acceptance_fingerprint(view, regions, acceptance)
+
+        if payload.acceptance_fingerprint is None:
+            raise ApiError(
+                422,
+                "PUBLISH_FINGERPRINT_REQUIRED",
+                "发布需附带验收响应中的 acceptance_fingerprint，"
+                "用于确认验收所用的 OCR 数据仍是现行结果",
+            )
+        if payload.acceptance_fingerprint != fingerprint:
+            raise ApiError(
+                409,
+                "ACCEPTANCE_STALE",
+                "验收后本图 OCR 数据已变化（或验收区/最低覆盖率不一致），"
+                "验收指纹不再匹配现行结果；请重新验收后再发布。",
+                details={
+                    "expected": fingerprint,
+                    "provided": payload.acceptance_fingerprint,
+                    "state_version": view["state_version"],
+                },
+            )
+        if not acceptance["all_passed"]:
+            raise ApiError(
+                409,
+                "ACCEPTANCE_NOT_PASSED",
+                "存在未通过验收的印刷区，不能发布；全文库仍可查询上次发布结果。",
+                details={"regions": acceptance["regions"], "counts": acceptance["counts"]},
+            )
+
+        acceptance_state_version = view["state_version"]
+        cur = conn.execute(
+            "INSERT INTO publications(image_id, acceptance_state_version, "
+            "acceptance_fingerprint, overall_verdict, published_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (image_id, acceptance_state_version, fingerprint,
+             acceptance["overall_verdict"], ts),
+        )
+        publication_id = int(cur.lastrowid)
+        for r in acceptance["regions"]:
+            conn.execute(
+                "INSERT INTO publication_regions(publication_id, region_id, x1, y1, x2, y2, "
+                "min_coverage, region_area, lower_area, lower_coverage, upper_area, "
+                "upper_coverage, verdict) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (publication_id, r["region_id"], r["x1"], r["y1"], r["x2"], r["y2"],
+                 r["min_coverage"], r["region_area"], r["lower_area"], r["lower_coverage"],
+                 r["upper_area"], r["upper_coverage"], r["verdict"]),
+            )
+        for side in (LEFT, RIGHT):
+            page = dict(view["pages"][side])
+            conn.execute(
+                "INSERT INTO publication_pages(publication_id, side, page_json) VALUES (?, ?, ?)",
+                (publication_id, side,
+                 json.dumps(page, ensure_ascii=False, sort_keys=True)),
+            )
+        version = db.next_state_version(conn)
+        conn.execute(
+            "UPDATE publications SET published_state_version = ? WHERE id = ?",
+            (version, publication_id),
+        )
+
+    return {
+        "image_id": image_id,
+        "publication_id": publication_id,
+        "acceptance_state_version": acceptance_state_version,
+        "state_version": version,
+        "published_at": ts,
+        "acceptance_fingerprint": fingerprint,
+        "regions": acceptance["regions"],
+        "overall_verdict": acceptance["overall_verdict"],
+        "counts": acceptance["counts"],
+        "pages": {side: view["pages"][side] for side in (LEFT, RIGHT)},
+        "message": "全部验收区通过且验收数据仍为现行结果，两页与验收结果已一并发布。",
+    }
+
+
+def get_published_pages(db: Database, image_id: str) -> dict[str, Any]:
+    """全文库按图查询上次成功发布的全部结果（只读）。"""
+    with db.read_tx() as conn:
+        img = conn.execute("SELECT image_id FROM images WHERE image_id = ?", (image_id,)).fetchone()
+        if img is None:
+            raise ApiError(404, "IMAGE_NOT_FOUND", f"未找到原图 {image_id}")
+        pub = conn.execute(
+            "SELECT * FROM publications WHERE image_id = ? ORDER BY id DESC LIMIT 1",
+            (image_id,),
+        ).fetchone()
+        if pub is None:
+            raise ApiError(
+                404,
+                "PUBLICATION_NOT_FOUND",
+                f"原图 {image_id} 尚无成功发布结果",
+                details={"image_id": image_id},
+            )
+        pub_regions = conn.execute(
+            "SELECT region_id, x1, y1, x2, y2, min_coverage, region_area, lower_area, "
+            "lower_coverage, upper_area, upper_coverage, verdict "
+            "FROM publication_regions WHERE publication_id = ? ORDER BY id",
+            (pub["id"],),
+        ).fetchall()
+        pages = {}
+        for row in conn.execute(
+            "SELECT side, page_json FROM publication_pages WHERE publication_id = ?",
+            (pub["id"],),
+        ).fetchall():
+            pages[row["side"]] = json.loads(row["page_json"])
+        version = db.current_state_version(conn)
+    regions = []
+    for r in pub_regions:
+        d = dict(r)
+        d["verdict_cn"] = VERDICT_CN.get(d["verdict"], d["verdict"])
+        regions.append(d)
+    return {
+        "image_id": image_id,
+        "state_version": version,
+        "publication": {
+            "publication_id": pub["id"],
+            "image_id": pub["image_id"],
+            "acceptance_state_version": pub["acceptance_state_version"],
+            "published_state_version": pub["published_state_version"],
+            "acceptance_fingerprint": pub["acceptance_fingerprint"],
+            "overall_verdict": pub["overall_verdict"],
+            "published_at": pub["published_at"],
+            "regions": regions,
+            "pages": {"left": pages.get(LEFT), "right": pages.get(RIGHT)},
+        },
+        "message": "返回该图上一次成功发布的全部结果（验收未过或写入失败不影响此结果）。",
     }

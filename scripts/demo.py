@@ -15,6 +15,14 @@
           跨缝旧框 C 单列 pending_reocr、覆盖状态 left=True/right=False
   阶段 7  附加：空复扫（空文本+空框）也算有效复扫（第二张图）
   阶段 8  补齐右页复扫后，两页到齐，跨缝队列清空（resolved）
+  阶段 9【按图验收·复扫前】登记验收图，改缝后逐区验收：
+          下界只算现行两页有字框，上界再计入待重识别有字框
+          → R2 跨缝区「待复扫」，R3/R4「漏扫」，整体不可发布（409）
+  阶段 10【复扫后验收】左页复扫后 R1/R2 通过，右页仍缺 → 仍不可发布
+         右页复扫后全部通过 → 发布两页与验收结果（201）
+  阶段 11【发布查询】GET published-pages 返回上次成功发布的完整结果
+  阶段 12【验收数据已变】复扫重传后旧指纹发布 → 409 ACCEPTANCE_STALE；
+          全文库仍按图查到阶段 10 的发布结果
 
 用法：
   python scripts/demo.py                # 默认 http://127.0.0.1:8000
@@ -38,9 +46,13 @@ RUN_ID = time.strftime("%m%d%H%M%S") + "-" + str(os.getpid())
 
 IMG = f"demo-spread-{RUN_ID}"
 IMG2 = f"demo-empty-{RUN_ID}"
+IMG3 = f"demo-accept-{RUN_ID}"
 CV_INIT = f"cv-init-{RUN_ID}"
 CV_RES_L = f"cv-rescan-left-{RUN_ID}"
 CV_RES_R = f"cv-rescan-right-{RUN_ID}"
+CV_ACC_INIT = f"cv-acc-init-{RUN_ID}"
+CV_ACC_RES_L = f"cv-acc-rescan-left-{RUN_ID}"
+CV_ACC_RES_R = f"cv-acc-rescan-right-{RUN_ID}"
 
 PASS = 0
 
@@ -234,6 +246,190 @@ def main() -> int:
     check(done["pending_reocr"] == [], "pending_reocr 已清空")
     check(done["cross_seam_old_box_count"] == 1, "跨缝旧框审计计数仍保留为 1")
     check(done["pages"]["right"]["status"] == "rescanned", "右页已由复扫整页替换")
+
+    # ===================== 按图验收与发布 =====================
+    # 验收图：原图 2400×1800，初始缝 1200，档案员改为 1180；
+    # 初次左页含一个跨越新缝的旧框「跨缝标题」，首次验收时它只能进上界。
+    print("\n" + "=" * 78)
+    print("【阶段 9】按图验收（复扫前）：下界=现行两页有字框；上界=再计入待重识别有字框")
+    print("=" * 78)
+    call("POST", "/api/images", {
+        "image_id": IMG3, "width": 2400, "height": 1800, "seam_x": 1200,
+        "title": "验收演示对开旧报",
+    }, expect=201)
+    call("POST", "/api/crop-versions", {
+        "crop_version": CV_ACC_INIT, "image_id": IMG3, "seam_x": 1200,
+        "kind": "initial",
+    }, expect=201)
+    call("POST", "/api/ocr-results", {
+        "crop_version": CV_ACC_INIT, "side": "left",
+        "text": "初次OCR·左页（验收前）",
+        "boxes": [
+            box("左栏头条", 100, 200, 420, 260, 0),
+            box("跨缝标题", 1160, 500, 1200, 560, 1),   # 跨越新缝 1180 → 待重识别
+        ],
+    }, expect=201)
+    call("POST", "/api/ocr-results", {
+        "crop_version": CV_ACC_INIT, "side": "right",
+        "text": "初次OCR·右页（验收前）",
+        "boxes": [box("右页正文", 50, 300, 300, 360, 0)],
+    }, expect=201)
+    call("POST", f"/api/images/{IMG3}/seam", {
+        "seam_x": 1180, "reason": "验收图改缝",
+    }, expect=200)
+
+    # 四个印刷区（原图像素矩形 + 最低覆盖率）
+    regions = [
+        {"region_id": "R1-左页头条区", "x1": 80, "y1": 180, "x2": 440, "y2": 280,
+         "min_coverage": 0.5},
+        {"region_id": "R2-跨缝标题区", "x1": 1140, "y1": 440, "x2": 1220, "y2": 580,
+         "min_coverage": 0.2},
+        {"region_id": "R3-右页正文区", "x1": 1200, "y1": 260, "x2": 1900, "y2": 420,
+         "min_coverage": 0.3},
+        {"region_id": "R4-右页下栏区", "x1": 1600, "y1": 1000, "x2": 1800, "y2": 1200,
+         "min_coverage": 0.5},
+    ]
+    _, acc_before = call("POST", f"/api/images/{IMG3}/region-acceptance",
+                         {"regions": regions}, expect=200)
+    by_id = {r["region_id"]: r for r in acc_before["regions"]}
+    # R2 跨缝区：现行有字框为 0；计入待重识别的「跨缝标题」后上界 0.214…
+    check(by_id["R2-跨缝标题区"]["lower_coverage"] == 0,
+          "R2 下界覆盖率 0（跨缝旧框不属于现行两页）")
+    check(by_id["R2-跨缝标题区"]["upper_coverage"] == 0.214286,
+          "R2 上界覆盖率 0.214286（计入待重识别有字框后）")
+    check(by_id["R2-跨缝标题区"]["verdict"] == "pending_rescan"
+          and by_id["R2-跨缝标题区"]["verdict_cn"] == "待复扫",
+          "R2 判定 = 待复扫（下界不足、上界也不足）")
+    check(by_id["R2-跨缝标题区"]["lower_area"] == 0
+          and by_id["R2-跨缝标题区"]["upper_area"] == 2400,
+          "R2 上界面积=待重识别框落区内的 40×60=2400")
+    check(by_id["R1-左页头条区"]["verdict"] == "pass",
+          "R1 下界 0.5333 ≥ 0.5 → 通过")
+    check(by_id["R3-右页正文区"]["verdict"] == "missing_scan",
+          "R3 下界 0.134、上界 0.134 < 0.3 → 漏扫")
+    check(by_id["R4-右页下栏区"]["verdict"] == "missing_scan",
+          "R4 无任何有字框 → 漏扫")
+    check(acc_before["overall_verdict"] == "missing_scan"
+          and acc_before["all_passed"] is False, "整体判定 = 漏扫，不可发布")
+    check(acc_before["counts"] == {"pass": 1, "pending_rescan": 1, "missing_scan": 2},
+          "验收计数：通过1/待复扫1/漏扫2")
+    _, list_after_accept = call("GET", "/api/images", expect=200)
+    check(acc_before["state_version"] == list_after_accept["state_version"],
+          "验收为只读操作，不推进 state_version")
+    _, rejected = call("POST", f"/api/images/{IMG3}/publish", {
+        "regions": regions,
+        "acceptance_fingerprint": acc_before["acceptance_fingerprint"],
+    }, expect=409)
+    check(rejected["error"]["code"] == "ACCEPTANCE_NOT_PASSED",
+          "验收未过 → 发布 409 ACCEPTANCE_NOT_PASSED")
+    call("GET", f"/api/images/{IMG3}/published-pages", expect=404)
+
+    print("\n【阶段 10】复扫前后验收：左页复扫后 R1/R2 转通过；右页复扫后全部通过并发布")
+    call("POST", "/api/crop-versions", {
+        "crop_version": CV_ACC_RES_L, "image_id": IMG3, "seam_x": 1180, "kind": "rescan",
+    }, expect=201)
+    call("POST", "/api/ocr-results", {
+        "crop_version": CV_ACC_RES_L, "side": "left",
+        "text": "复扫·左页（按新缝 1180）",
+        "boxes": [
+            box("新左页正文", 80, 190, 1120, 280, 0),
+            box("新左页标题", 1100, 440, 1160, 580, 1),
+        ],
+    }, expect=201)
+    _, acc_left = call("POST", f"/api/images/{IMG3}/region-acceptance",
+                       {"regions": regions}, expect=200)
+    by_id = {r["region_id"]: r for r in acc_left["regions"]}
+    check(by_id["R1-左页头条区"]["lower_coverage"] == 0.9
+          and by_id["R1-左页头条区"]["verdict"] == "pass",
+          "左页复扫后 R1 下界升到 0.9 → 通过")
+    check(by_id["R2-跨缝标题区"]["verdict"] == "pass",
+          "左页复扫后 R2 由复扫框直接覆盖 0.25 → 通过（无需再用上界）")
+    check(by_id["R3-右页正文区"]["verdict"] == "missing_scan"
+          and by_id["R4-右页下栏区"]["verdict"] == "missing_scan",
+          "右页尚未复扫：R3/R4 仍漏扫")
+    check(acc_left["overall_verdict"] == "missing_scan",
+          "仅一页复扫：整体仍不通过，不可发布")
+
+    call("POST", "/api/crop-versions", {
+        "crop_version": CV_ACC_RES_R, "image_id": IMG3, "seam_x": 1180, "kind": "rescan",
+    }, expect=201)
+    call("POST", "/api/ocr-results", {
+        "crop_version": CV_ACC_RES_R, "side": "right",
+        "text": "复扫·右页（按新缝 1180）",
+        "boxes": [
+            box("新右页正文", 40, 300, 900, 400, 0),
+            box("新右页下栏", 420, 1000, 600, 1200, 1),
+        ],
+    }, expect=201)
+    _, acc_ok = call("POST", f"/api/images/{IMG3}/region-acceptance",
+                     {"regions": regions}, expect=200)
+    check(acc_ok["overall_verdict"] == "pass" and acc_ok["all_passed"] is True,
+          "两页复扫到齐：全部验收区通过")
+    check(acc_ok["counts"] == {"pass": 4, "pending_rescan": 0, "missing_scan": 0},
+          "验收计数：4 区全部通过")
+    check(acc_ok["reocr_status"] == "resolved", "待重识别队列已清空（resolved）")
+    check(acc_ok["regions"][1]["upper_coverage"] == 0.25,
+          "R2 上界随待重识别队列清空而回落，与下界相同（0.25）")
+
+    _, pub = call("POST", f"/api/images/{IMG3}/publish", {
+        "regions": regions,
+        "acceptance_fingerprint": acc_ok["acceptance_fingerprint"],
+    }, expect=201)
+    check(pub["overall_verdict"] == "pass" and pub["counts"]["pass"] == 4,
+          "全部区通过 → 发布成功，验收结果一并落库")
+    check(pub["acceptance_state_version"] == acc_ok["state_version"]
+          and pub["state_version"] == acc_ok["state_version"] + 1,
+          "发布基于验收时的状态版本，且发布后版本 +1")
+
+    print("\n【阶段 11】全文库按图查询上次发布结果")
+    _, published = call("GET", f"/api/images/{IMG3}/published-pages", expect=200)
+    p = published["publication"]
+    check(p["publication_id"] == pub["publication_id"], "查询到刚发布的那一版")
+    check(p["acceptance_fingerprint"] == acc_ok["acceptance_fingerprint"],
+          "发布留存了验收指纹")
+    check(len(p["regions"]) == 4
+          and [r["verdict_cn"] for r in p["regions"]] == ["通过"] * 4,
+          "发布留存了 4 个验收区的上下界与判定")
+    check(p["pages"]["left"]["text"].startswith("复扫·左页")
+          and p["pages"]["right"]["text"].startswith("复扫·右页"),
+          "发布的左/右两页来自现行复扫结果")
+    check((p["pages"]["left"]["boxes"][1]["x1"],
+           p["pages"]["left"]["boxes"][1]["y1"],
+           p["pages"]["left"]["boxes"][1]["x2"],
+           p["pages"]["left"]["boxes"][1]["y2"]) == (1100, 440, 1160, 580),
+          "发布页面保留页内坐标与框文字")
+
+    print("\n【阶段 12】验收后数据被替换：旧指纹发布 → 409；已发布结果不受影响")
+    # 右页复扫重传（整页替换）：同一裁版版号+右页，正文框移出验收区
+    call("POST", "/api/ocr-results", {
+        "crop_version": CV_ACC_RES_R, "side": "right",
+        "text": "复扫·右页（误重传的空版）",
+        "boxes": [box("误重传框", 40, 600, 900, 700, 0)],
+    }, expect=201)
+    _, stale = call("POST", f"/api/images/{IMG3}/publish", {
+        "regions": regions,
+        "acceptance_fingerprint": acc_ok["acceptance_fingerprint"],
+    }, expect=409)
+    check(stale["error"]["code"] == "ACCEPTANCE_STALE",
+          "验收后 OCR 数据已变 → 409 ACCEPTANCE_STALE（拒绝发布）")
+    _, acc_bad = call("POST", f"/api/images/{IMG3}/region-acceptance",
+                      {"regions": regions}, expect=200)
+    check(acc_bad["overall_verdict"] == "missing_scan",
+          "重传后重新验收：R3/R4 变为漏扫")
+    _, rejected2 = call("POST", f"/api/images/{IMG3}/publish", {
+        "regions": regions,
+        "acceptance_fingerprint": acc_bad["acceptance_fingerprint"],
+    }, expect=409)
+    check(rejected2["error"]["code"] == "ACCEPTANCE_NOT_PASSED",
+          "重算验收未通过 → 发布 409 ACCEPTANCE_NOT_PASSED")
+    _, still = call("GET", f"/api/images/{IMG3}/published-pages", expect=200)
+    sp = still["publication"]
+    check(sp["publication_id"] == pub["publication_id"],
+          "两次发布失败均未写入：仍返回上一次发布 ID")
+    check(sp["published_state_version"] == pub["state_version"],
+          "发布失败不推进已发布版本")
+    check(sp["pages"]["right"]["text"] == "复扫·右页（按新缝 1180）",
+          "全文库仍按图查到上次发布的两页结果")
 
     print("\n" + "=" * 78)
     print(f"🎉 演示全部通过：{PASS} 项断言成功。")

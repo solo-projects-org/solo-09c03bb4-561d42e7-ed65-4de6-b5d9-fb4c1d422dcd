@@ -49,3 +49,13 @@ def test_demo_scripts_cover_required_requests():
         assert marker in sh, f"demo.sh 缺少阶段标记 {marker}"
         assert marker in py, f"demo.py 缺少阶段标记 {marker}"
     assert "/api/ocr-results" in sh and "/api/ocr-results" in py
+    # 按图验收与发布：两个脚本都要有验收、发布、发布结果查询三段请求
+    for path in ("region-acceptance", "publish", "published-pages"):
+        assert path in sh, f"demo.sh 缺少 {path} 请求"
+        assert path in py, f"demo.py 缺少 {path} 请求"
+    # 验收请求必须带区编号、像素矩形和最低覆盖率
+    for marker in ("region_id", "min_coverage", "x1", "y1", "x2", "y2"):
+        assert marker in sh and marker in py
+    # 复扫前后验收与查询都要有阶段标记
+    for marker in ("验收", "发布"):
+        assert marker in sh and marker in py

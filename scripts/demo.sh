@@ -7,6 +7,11 @@
 #   2) 一页复扫        POST /api/ocr-results（新裁页版号 + 左页，整页替换）
 #   3) 旧结果迟到      POST /api/ocr-results（旧裁页版号 + 右页，改缝后才到达）
 # 另含：登记原图、登记裁页版号、查询现行两页、空复扫、补齐第二页复扫。
+# 以及按图验收与发布（见步骤 9-12）：
+#   9)  复扫前逐区验收：下界=现行两页有字框，上界=再计入待重识别有字框
+#   10) 复扫后验收：全部通过才发布（POST publish）
+#   11) 全文库按图查询上次发布结果（GET published-pages）
+#   12) 验收后 OCR 数据被替换、旧指纹发布被拒；已发布结果仍可查
 #
 # 用法：
 #   docker compose up --build -d          # 先启动服务（或本地 uvicorn）
@@ -22,11 +27,31 @@ BASE_URL="${BASE_URL:-http://127.0.0.1:8000}"
 RUN_ID="$(date +%m%d%H%M%S)-$$"
 IMG="demo-curl-${RUN_ID}"
 IMG2="demo-curl-empty-${RUN_ID}"
+IMG3="demo-curl-accept-${RUN_ID}"
 CV_INIT="cv-init-${RUN_ID}"
 CV_RES_L="cv-rescan-left-${RUN_ID}"
 CV_RES_R="cv-rescan-right-${RUN_ID}"
+CV_ACC_INIT="cv-acc-init-${RUN_ID}"
+CV_ACC_RES_L="cv-acc-rescan-left-${RUN_ID}"
+CV_ACC_RES_R="cv-acc-rescan-right-${RUN_ID}"
+
+# 验收请求体（各区编号、原图像素矩形、最低覆盖率）
+REGIONS_LIST='[
+  {"region_id": "R1-左页头条区", "x1": 80,   "y1": 180,  "x2": 440,  "y2": 280,  "min_coverage": 0.5},
+  {"region_id": "R2-跨缝标题区", "x1": 1140, "y1": 440,  "x2": 1220, "y2": 580,  "min_coverage": 0.2},
+  {"region_id": "R3-右页正文区", "x1": 1200, "y1": 260,  "x2": 1900, "y2": 420,  "min_coverage": 0.3},
+  {"region_id": "R4-右页下栏区", "x1": 1600, "y1": 1000, "x2": 1800, "y2": 1200, "min_coverage": 0.5}
+]'
+REGIONS_JSON="{\"regions\": ${REGIONS_LIST}}"
+
+# fp_from_body <验收响应体>：提取 acceptance_fingerprint（纯 shell，无 python 依赖）
+fp_from_body() {
+  printf '%s' "$1" | grep -o '"acceptance_fingerprint":[^,}]*' | head -1 \
+    | sed -E 's/.*"([0-9a-f]{64})".*/\1/'
+}
 
 FAILURES=0
+LAST_BODY=""
 
 # req <METHOD> <PATH> <JSON_BODY|-> [EXPECT_STATUS]
 req() {
@@ -47,6 +72,7 @@ req() {
   fi
 
   echo "  --- HTTP ${status}${expect:+(期望 ${expect})} ---"
+  LAST_BODY="$(cat "$tmp")"
   if command -v python3 >/dev/null 2>&1 && python3 -m json.tool "$tmp" >/dev/null 2>&1; then
     python3 -m json.tool "$tmp"
   else
@@ -183,6 +209,109 @@ req POST /api/ocr-results "{
   ]
 }" 201
 req GET "/api/images/${IMG}/current-pages" - 200
+
+# ---------------------------------------------------------------------------
+# 步骤 9【按图验收·复扫前】登记验收图并改缝；逐区验收
+#   下界只算现行两页有字框；上界再计入待重识别有字框（重叠只计一次）
+#   预期：R1 通过；R2 待复扫（上界 0.214286）；R3/R4 漏扫 → 整体不可发布
+# ---------------------------------------------------------------------------
+echo
+echo "【步骤 9】按图验收（复扫前）"
+req POST /api/images "{
+  \"image_id\": \"${IMG3}\", \"width\": 2400, \"height\": 1800, \"seam_x\": 1200,
+  \"title\": \"验收演示对开旧报(curl)\"
+}" 201
+req POST /api/crop-versions "{
+  \"crop_version\": \"${CV_ACC_INIT}\", \"image_id\": \"${IMG3}\",
+  \"seam_x\": 1200, \"kind\": \"initial\"
+}" 201
+req POST /api/ocr-results "{
+  \"crop_version\": \"${CV_ACC_INIT}\", \"side\": \"left\",
+  \"text\": \"初次OCR·左页（验收前）\",
+  \"boxes\": [
+    {\"seq\": 0, \"text\": \"左栏头条\", \"x1\": 100,  \"y1\": 200, \"x2\": 420,  \"y2\": 260},
+    {\"seq\": 1, \"text\": \"跨缝标题\", \"x1\": 1160, \"y1\": 500, \"x2\": 1200, \"y2\": 560}
+  ]
+}" 201
+req POST /api/ocr-results "{
+  \"crop_version\": \"${CV_ACC_INIT}\", \"side\": \"right\",
+  \"text\": \"初次OCR·右页（验收前）\",
+  \"boxes\": [
+    {\"seq\": 0, \"text\": \"右页正文\", \"x1\": 50, \"y1\": 300, \"x2\": 300, \"y2\": 360}
+  ]
+}" 201
+req POST "/api/images/${IMG3}/seam" "{\"seam_x\": 1180, \"reason\": \"验收图改缝\"}" 200
+req POST "/api/images/${IMG3}/region-acceptance" "${REGIONS_JSON}" 200
+ACCEPT_BEFORE="$LAST_BODY"
+FP_BEFORE="$(fp_from_body "$ACCEPT_BEFORE")"
+req POST "/api/images/${IMG3}/publish" "{
+  \"regions\": ${REGIONS_LIST},
+  \"acceptance_fingerprint\": \"${FP_BEFORE}\"
+}" 409
+req GET "/api/images/${IMG3}/published-pages" - 404
+
+# ---------------------------------------------------------------------------
+# 步骤 10【复扫后验收】左页复扫 → R1/R2 通过；右页复扫 → 4 区全通过并发布
+# ---------------------------------------------------------------------------
+echo
+echo "【步骤 10】复扫后验收并发布"
+req POST /api/crop-versions "{
+  \"crop_version\": \"${CV_ACC_RES_L}\", \"image_id\": \"${IMG3}\",
+  \"seam_x\": 1180, \"kind\": \"rescan\"
+}" 201
+req POST /api/ocr-results "{
+  \"crop_version\": \"${CV_ACC_RES_L}\", \"side\": \"left\",
+  \"text\": \"复扫·左页（按新缝1180）\",
+  \"boxes\": [
+    {\"seq\": 0, \"text\": \"新左页正文\", \"x1\": 80,   \"y1\": 190, \"x2\": 1120, \"y2\": 280},
+    {\"seq\": 1, \"text\": \"新左页标题\", \"x1\": 1100, \"y1\": 440, \"x2\": 1160, \"y2\": 580}
+  ]
+}" 201
+req POST "/api/images/${IMG3}/region-acceptance" "${REGIONS_JSON}" 200
+req POST /api/crop-versions "{
+  \"crop_version\": \"${CV_ACC_RES_R}\", \"image_id\": \"${IMG3}\",
+  \"seam_x\": 1180, \"kind\": \"rescan\"
+}" 201
+req POST /api/ocr-results "{
+  \"crop_version\": \"${CV_ACC_RES_R}\", \"side\": \"right\",
+  \"text\": \"复扫·右页（按新缝1180）\",
+  \"boxes\": [
+    {\"seq\": 0, \"text\": \"新右页正文\", \"x1\": 40,  \"y1\": 300,  \"x2\": 900, \"y2\": 400},
+    {\"seq\": 1, \"text\": \"新右页下栏\", \"x1\": 420, \"y1\": 1000, \"x2\": 600, \"y2\": 1200}
+  ]
+}" 201
+req POST "/api/images/${IMG3}/region-acceptance" "${REGIONS_JSON}" 200
+ACCEPT_OK="$LAST_BODY"
+FP_OK="$(fp_from_body "$ACCEPT_OK")"
+req POST "/api/images/${IMG3}/publish" "{
+  \"regions\": ${REGIONS_LIST},
+  \"acceptance_fingerprint\": \"${FP_OK}\"
+}" 201
+
+# ---------------------------------------------------------------------------
+# 步骤 11【发布查询】全文库按图查询上次成功发布的完整结果
+# ---------------------------------------------------------------------------
+echo
+echo "【步骤 11】全文库按图查询上次发布结果"
+req GET "/api/images/${IMG3}/published-pages" - 200
+
+# ---------------------------------------------------------------------------
+# 步骤 12【验收数据已变】右页复扫重传后，用旧指纹发布被拒；已发布结果仍可查
+# ---------------------------------------------------------------------------
+echo
+echo "【步骤 12】验收后 OCR 数据被替换：旧指纹发布 409，已发布结果仍可查"
+req POST /api/ocr-results "{
+  \"crop_version\": \"${CV_ACC_RES_R}\", \"side\": \"right\",
+  \"text\": \"复扫·右页（误重传空版）\",
+  \"boxes\": [
+    {\"seq\": 0, \"text\": \"误重传框\", \"x1\": 40, \"y1\": 600, \"x2\": 900, \"y2\": 700}
+  ]
+}" 201
+req POST "/api/images/${IMG3}/publish" "{
+  \"regions\": ${REGIONS_LIST},
+  \"acceptance_fingerprint\": \"${FP_OK}\"
+}" 409
+req GET "/api/images/${IMG3}/published-pages" - 200
 
 echo
 echo "######################################################################"

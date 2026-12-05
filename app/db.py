@@ -85,6 +85,47 @@ CREATE TABLE IF NOT EXISTS ocr_boxes (
 CREATE INDEX IF NOT EXISTS idx_crop_versions_image ON crop_versions(image_id);
 CREATE INDEX IF NOT EXISTS idx_ocr_pages_crop ON ocr_pages(crop_version);
 CREATE INDEX IF NOT EXISTS idx_ocr_boxes_page ON ocr_boxes(ocr_page_id);
+
+-- 发布记录：每次“全部区通过 + 验收数据仍为现行结果”后追加一行；
+-- 全文库按图查询时取该图 id 最大的一行（= 上次成功发布的结果）。
+CREATE TABLE IF NOT EXISTS publications (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    image_id               TEXT NOT NULL REFERENCES images(image_id),
+    acceptance_state_version INTEGER NOT NULL,  -- 验收所基于的已提交状态版本
+    published_state_version  INTEGER NOT NULL DEFAULT 0,  -- 发布提交后的版本
+    acceptance_fingerprint TEXT NOT NULL,
+    overall_verdict        TEXT NOT NULL,
+    published_at           TEXT NOT NULL
+);
+
+-- 一次发布中各验收区的上下界与判定（快照留存，供全文库复核）
+CREATE TABLE IF NOT EXISTS publication_regions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    publication_id  INTEGER NOT NULL REFERENCES publications(id) ON DELETE CASCADE,
+    region_id       TEXT NOT NULL,
+    x1              INTEGER NOT NULL,
+    y1              INTEGER NOT NULL,
+    x2              INTEGER NOT NULL,
+    y2              INTEGER NOT NULL,
+    min_coverage    REAL NOT NULL,
+    region_area     INTEGER NOT NULL,
+    lower_area      INTEGER NOT NULL,
+    lower_coverage  REAL NOT NULL,
+    upper_area      INTEGER NOT NULL,
+    upper_coverage  REAL NOT NULL,
+    verdict         TEXT NOT NULL,
+    UNIQUE (publication_id, region_id)
+);
+
+-- 一次发布所带的两页结果快照（整页 JSON，含框与来源；后续复扫不影响已发布结果）
+CREATE TABLE IF NOT EXISTS publication_pages (
+    publication_id  INTEGER NOT NULL REFERENCES publications(id) ON DELETE CASCADE,
+    side            TEXT NOT NULL CHECK (side IN ('left', 'right')),
+    page_json       TEXT NOT NULL,
+    PRIMARY KEY (publication_id, side)
+);
+
+CREATE INDEX IF NOT EXISTS idx_publications_image ON publications(image_id, id);
 """
 
 

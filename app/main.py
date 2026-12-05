@@ -18,7 +18,14 @@ from fastapi.responses import JSONResponse
 
 from . import __version__, service
 from .db import Database
-from .schemas import CropVersionCreate, ImageCreate, OcrResultIn, SeamChangeIn
+from .schemas import (
+    CropVersionCreate,
+    ImageCreate,
+    OcrResultIn,
+    PublishIn,
+    RegionAcceptanceIn,
+    SeamChangeIn,
+)
 
 
 def create_app(db_path: str | Path | None = None) -> FastAPI:
@@ -128,6 +135,33 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     @app.get("/api/ocr-results", tags=["裁页版号与OCR"], summary="留存的 OCR 页（含框）")
     def list_ocr(image_id: str | None = None, crop_version: str | None = None) -> dict[str, Any]:
         return service.list_ocr_results(app.state.db, image_id, crop_version)
+
+    # ---------------- 按图验收与发布 ----------------
+
+    @app.post(
+        "/api/images/{image_id}/region-acceptance",
+        tags=["按图验收与发布"],
+        summary="按图上圈出的印刷区验收（上下界覆盖率与逐区判定）",
+    )
+    def region_acceptance(image_id: str, payload: RegionAcceptanceIn) -> dict[str, Any]:
+        return service.get_region_acceptance(app.state.db, image_id, payload)
+
+    @app.post(
+        "/api/images/{image_id}/publish",
+        status_code=201,
+        tags=["按图验收与发布"],
+        summary="全部区通过且验收数据仍为现行结果时发布两页与验收结果",
+    )
+    def publish(image_id: str, payload: PublishIn) -> dict[str, Any]:
+        return service.publish(app.state.db, image_id, payload)
+
+    @app.get(
+        "/api/images/{image_id}/published-pages",
+        tags=["按图验收与发布"],
+        summary="全文库按图查询上次成功发布的全部结果（只读）",
+    )
+    def published_pages(image_id: str) -> dict[str, Any]:
+        return service.get_published_pages(app.state.db, image_id)
 
     return app
 

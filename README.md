@@ -11,7 +11,12 @@
    - 所有框**先还原到原图坐标**，再按**现行页缝归页**并**换算成现行页内坐标**；
    - 跨越现行缝的旧框进入 `pending_reocr` **单列待重识别**，直到**左右两页都收到复扫**才清空；
 4. 一次查询在单个 SQLite 快照事务内完成，**只使用同一份已提交状态**（响应带 `state_version`）；
-5. 查询路径只读、不写入；写入事务失败整体回滚，**已提交数据照常供数**。
+5. 查询路径只读、不写入；写入事务失败整体回滚，**已提交数据照常供数**；
+6. **按图验收**：按原图上圈出的印刷区，用现行两页有字框算覆盖**下界**，
+   再计入待重识别有字框算**上界**（框按原图坐标裁剪、重叠只计一次）；
+   下界达标即通过、上界仍不足报漏扫、其余标待复扫；
+7. **发布**：只有全部区通过、**且验收所用的 OCR 数据仍是现行结果**，才把两页与验收
+   结果一并发布；验收未过或写入失败时，全文库按图查询仍返回**上一次发布**的结果。
 
 ---
 
@@ -25,13 +30,15 @@
 │   ├── service.py      # 领域逻辑：改缝、留存、坐标流水线、现行两页装配
 │   └── db.py           # SQLite schema、事务/快照上下文、state_version
 ├── scripts/
-│   ├── demo.sh         # curl 版演示请求序列（改缝 / 一页复扫 / 旧结果迟到…）
-│   ├── demo.py         # 仅标准库的端到端演示，含 52 项断言（可在容器内运行）
+│   ├── demo.sh         # curl 版演示请求序列（改缝 / 一页复扫 / 旧结果迟到 / 验收与发布…）
+│   ├── demo.py         # 仅标准库的端到端演示，含 106 项断言（可在容器内运行）
 │   └── run_local.py    # 本地无 Docker 启动器
-├── tests/              # pytest：核心流程、规则/容错/并发、交付物核对（16 项）
+├── tests/              # pytest：核心流程、规则/容错/并发、验收发布、交付物核对（23 项）
 ├── docs/
-│   ├── openapi.json            # 导出的 OpenAPI 3 文档
-│   └── example-current-pages.json  # 中间态（仅左页复扫）真实查询响应样例
+│   ├── openapi.json                 # 导出的 OpenAPI 3 文档（12 路径）
+│   ├── example-current-pages.json   # 中间态（仅左页复扫）真实查询响应样例
+│   ├── example-region-acceptance.json  # 按图验收真实响应样例（含待复扫/漏扫）
+│   └── example-published-pages.json    # 已发布结果查询真实响应样例
 ├── data/               # 运行期 SQLite 与日志（gitignore，容器内挂载 /data 卷）
 ├── Dockerfile
 ├── docker-compose.yml
@@ -90,6 +97,11 @@ python scripts/run_local.py          # 等价于 uvicorn app.main:app --host 0.0
 | 6 | `GET /api/images/{id}/current-pages` | 左=`rescanned`；右=`initial_remapped`，旧右框换算为 `(70,300,320,360)`；B 归右页换算 `(5,700,18,740)`；C 进入 `pending_reocr`；覆盖 `{left:true,right:false}` |
 | 7 | 另一张图提交 `text:"",boxes:[]` 复扫 | 空结果也算 → `rescanned_empty`、覆盖为 true |
 | 8 | 补齐右页复扫 | `reocr_status=resolved`、`pending_reocr=[]`（跨缝计数仍保留审计） |
+| 9 | 验收图 `POST region-acceptance`（复扫前） | R1 通过；R2 下界 0 / 上界 0.214286 → **待复扫**；R3/R4 → **漏扫**；发布 409 `ACCEPTANCE_NOT_PASSED` |
+| 10 | 左页复扫后再验收，右页复扫后再验收 | R1/R2 转通过 → 仍不可发布；右页复扫后 4 区全通过 → `POST publish` 201 |
+| 11 | `GET published-pages` | 返回上次发布的两页 + 4 区上下界与判定 |
+| 12 | 右页复扫被误重传后旧指纹发布 | 409 `ACCEPTANCE_STALE`；`published-pages` 仍返回上一次发布结果 |
+| 13 | 发布写入失败（测试注入） | 事务回滚，`publication_id`/`state_version` 不前进；查询仍返回上次发布 |
 
 完整请求序列见 `scripts/demo.sh`；带断言的可执行版本见 `scripts/demo.py`
 （`BASE_URL` 可指向任意运行实例，退出码 0 即全部通过）。
@@ -111,6 +123,9 @@ python scripts/run_local.py          # 等价于 uvicorn app.main:app --host 0.0
 | POST | `/api/crop-versions` | 登记裁页版号 `{crop_version,image_id,seam_x,kind?}`；重复且一致幂等 200，冲突 409 |
 | POST | `/api/ocr-results` | 接收 OCR：`{crop_version,side:"left"|"right",text,boxes:[{seq?,text?,x1,y1,x2,y2}]}` |
 | GET | `/api/ocr-results?image_id=&crop_version=` | 查询已留存 OCR 页（含全部框） |
+| POST | `/api/images/{image_id}/region-acceptance` | **按图验收**：`{regions:[{region_id,x1,y1,x2,y2,min_coverage}]}`，返回各区覆盖上下界与判定 |
+| POST | `/api/images/{image_id}/publish` | **发布**：全部区通过且验收数据仍为现行结果时，把两页与验收结果一并发布（201） |
+| GET | `/api/images/{image_id}/published-pages` | **全文库按图查询上次发布结果**（只读；验收未过/写入失败时仍返回上次成功发布） |
 
 `POST /api/ocr-results` 的裁版几何有两种提供方式：
 
@@ -174,19 +189,76 @@ python scripts/run_local.py          # 等价于 uvicorn app.main:app --host 0.0
 `initial_remapped`（改缝后该页未复扫，沿用初次框经坐标流水线归页）、
 `no_available_boxes`（既无复扫也无可归页旧框）。
 
+### 按图验收（`POST /api/images/{id}/region-acceptance`）
+
+档案员在**原图**上圈出印刷区，逐区给出编号、原图像素矩形和最低覆盖率：
+
+```json
+{
+  "regions": [
+    {"region_id": "R1-左页头条区", "x1": 80,   "y1": 180,  "x2": 440,  "y2": 280,  "min_coverage": 0.5},
+    {"region_id": "R2-跨缝标题区", "x1": 1140, "y1": 440,  "x2": 1220, "y2": 580,  "min_coverage": 0.2},
+    {"region_id": "R3-右页正文区", "x1": 1200, "y1": 260,  "x2": 1900, "y2": 420,  "min_coverage": 0.3},
+    {"region_id": "R4-右页下栏区", "x1": 1600, "y1": 1000, "x2": 1800, "y2": 1200, "min_coverage": 0.5}
+  ]
+}
+```
+
+计算规则（“有字框”= 框内文字非空；全部先还原到**原图坐标**）：
+
+- **下界** = 现行两页有字框落在区内的**并集**面积 / 区面积（重叠只计一次）；
+- **上界** = 现行两页 ∪ **待重识别**（`pending_reocr`）有字框的并集面积 / 区面积；
+- 判定：下界 ≥ `min_coverage` → `pass`；否则上界仍 < `min_coverage` → `missing_scan`；
+  其余（下界不足但上界可达）→ `pending_rescan`。比较用精确有理数，避免浮点边界误判。
+
+响应每个区包含 `region_area / lower_area / lower_coverage / upper_area / upper_coverage /
+verdict / verdict_cn`；顶层给出 `overall_verdict`（有漏扫即 `missing_scan`，否则有
+待复扫则 `pending_rescan`，全通过为 `pass`）、`counts` 与 `acceptance_fingerprint`。
+该接口只读，不推进 `state_version`。真实响应样例见 `docs/example-region-acceptance.json`。
+
+### 发布（`POST /api/images/{id}/publish`）
+
+```json
+{"regions": [ ...同验收请求... ], "acceptance_fingerprint": "<验收响应中的指纹>"}
+```
+
+在一个 `BEGIN IMMEDIATE` 写事务内**重算验收并核对指纹**：
+
+- 任一区未通过 → **409 `ACCEPTANCE_NOT_PASSED`**，不写入任何内容；
+- 指纹缺失 → 422 `PUBLISH_FINGERPRINT_REQUIRED`；指纹与重算不一致（验收后 OCR
+  数据被复扫整页替换/重传等改变）→ **409 `ACCEPTANCE_STALE`**，不写入；
+- 全部通过且数据仍是现行结果 → 201，两页快照 + 逐区上下界/判定 + 验收状态版本
+  一并落库（`publications` / `publication_regions` / `publication_pages` 三张表）。
+
+写入失败整体回滚，不会留下半次发布。
+
+### 已发布结果查询（`GET /api/images/{id}/published-pages`）
+
+全文库按图取**该图 id 最大的一条发布记录**，返回发布时的两页（含框与页内坐标）和
+逐区验收结果。**验收未过或发布写入失败时，本接口仍返回上一次成功发布的结果**；
+从未发布过则 404 `PUBLICATION_NOT_FOUND`。真实响应样例见
+`docs/example-published-pages.json`。
+
 ## 持久化与一致性
 
 SQLite 表：`images`、`seam_changes`（`image_id` 主键即每图至多一条改缝记录）、
 `crop_versions`、`ocr_pages`（`UNIQUE(crop_version,side)`）、`ocr_boxes`，
-外加 `meta(state_version)`。连接启用 WAL、外键、`busy_timeout`。
+外加 `meta(state_version)`；发布相关表 `publications`、`publication_regions`
+（逐区上下界与判定）、`publication_pages`（两页 JSON 快照）。连接启用 WAL、外键、
+`busy_timeout`。
 
-- **写入**：每请求一个 `BEGIN IMMEDIATE` 事务，登记/改缝/回传与 `state_version+1`
-  同事务提交；异常回滚，不会留下半页框。
+- **写入**：每请求一个 `BEGIN IMMEDIATE` 事务，登记/改缝/回传/发布与 `state_version+1`
+  同事务提交；异常回滚，不会留下半页框或半次发布。
 - **查询**：一个 `BEGIN` 只读事务读完图、改缝、裁版、全部 OCR 页与框，再做纯函数装配；
   WAL 快照保证一次查询内所有数据来自同一已提交版本。
-- **写入失败照旧供数**：`GET current-pages` 等读接口不产生任何写操作；
-  即使写入路径故障（见测试 `test_write_failure_still_serves_committed_data`），
-  已提交数据仍正常返回。
+- **验收**：只读快照内完成，响应带 `state_version` 与 `acceptance_fingerprint`
+  （对本图现行两页内容、待重识别框、验收区与逐区结果做规范化 SHA-256）。
+- **发布**：在写事务内**重算验收并核对指纹**，内容一变即 409 `ACCEPTANCE_STALE`；
+  未通过 409 `ACCEPTANCE_NOT_PASSED`。两次失败都不写入，`published-pages`
+  始终返回上一次成功发布。
+- **写入失败照旧供数**：`GET current-pages` / `published-pages` 等读接口不产生任何
+  写操作；即使写入路径故障（见测试 `test_write_failure_still_serves_committed_data`
+  与 `test_write_failure_keeps_last_published_result`），已提交数据仍正常返回。
 
 ## 测试
 
@@ -198,10 +270,12 @@ python scripts/demo.py
 bash scripts/demo.sh
 ```
 
-当前 **16 项测试全部通过**，覆盖：核心剧情全链路与精确坐标断言、空复扫计数、
+当前 **23 项测试全部通过**，覆盖：核心剧情全链路与精确坐标断言、空复扫计数、
 改缝一次/冲突/越界、框校验与裁页范围、重复回传整页替换、未知裁版几何补登、
 写入故障后仍供数、写事务回滚、6 写 + 4 读并发、坐标边界语义、
-Docker Compose/Dockerfile/演示脚本交付物核对。
+验收区并集面积（重叠只计一次）、有字框/空文字框、上下界与三种判定、
+待重识别队列开闭对上下界的影响、验收指纹过期与未通过时拒绝发布、
+发布写入失败后仍可查上次发布、Docker Compose/Dockerfile/演示脚本交付物核对。
 
 ## 环境变量
 
